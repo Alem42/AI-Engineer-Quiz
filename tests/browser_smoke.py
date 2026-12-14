@@ -144,3 +144,79 @@ def test_mobile_navigation_and_binary_json(page):
     page.once("dialog", lambda d: d.accept())
     page.click("#d-delete")
     expect(page.locator("#result-title")).to_have_text("0 matches")
+
+
+def test_campaign_pages_and_export(page):
+    def ids():
+        return page.locator("#grid [data-uuid]").evaluate_all("els => els.map(e => e.dataset.uuid)")
+
+    first = ids()
+    page.click("#next-page")
+    expect(page.locator("#page-info")).to_have_text("2 / 2")
+    second = ids()
+    assert len(set(first + second)) == 24
+    assert [row["uuid"] for row in export(page)] == first + second
+    page.select_option("#sort", "oldest")
+    expect(page.locator("#page-info")).to_have_text("1 / 2")
+    assert ids() == second[::-1]
+    page.select_option("#page-size", "24")
+    expect(page.locator("#grid .card")).to_have_count(24)
+    page.select_option("#collection-filter", label="Environment & Survey")
+    page.select_option("#media-filter", "image")
+    page.fill("#search", "harbor")
+    page.fill("#include-tag", "approv")
+    page.get_by_role("button", name="approved", exact=True).click()
+    page.fill("#include-tag", "campaign")
+    page.press("#include-tag", "Enter")
+    expect(page.locator("#result-title")).to_have_text("4 matches")
+    page.fill("#exclude-tag", "internal")
+    page.click("#exclude-form .tag-entry button")
+    expect(page.locator("#result-title")).to_have_text("3 matches")
+    page.click("#show-list")
+    page.reload()
+    expect(page.locator("#grid tbody tr")).to_have_count(3)
+    expect(page.locator("#grid mark").first).to_have_text("Harbor")
+    expect(page.locator("#export-csv")).to_contain_text("3")
+    assert [r["uuid"] for r in export(page)] == ids()
+    page.fill("#exclude-tag", "campaign")
+    page.press("#exclude-tag", "Enter")
+    expect(page.locator("#empty")).to_contain_text("Both required and excluded")
+    assert export(page) == []
+    page.click("#reset-empty")
+    expect(page.locator("#result-title")).to_have_text("24 matches")
+
+
+def test_stale_requests_and_failed_download(page):
+    held = []
+    page.route(re.compile(r"/api/assets\?.*q=harbor"), lambda route: held.append(route), times=1)
+    with page.expect_request(re.compile(r"/api/assets\?.*q=harbor")):
+        page.fill("#search", "harbor")
+    page.fill("#search", "skyline")
+    expect(page.locator("#result-title")).to_have_text("2 matches")
+    held[0].fulfill(status=500)
+    expect(page.locator("#grid .title").first).to_contain_text("skyline")
+    page.route(re.compile(r"/api/assets\?"), lambda r: r.fulfill(status=500), times=1)
+    page.click("#clear-filters")
+    expect(page.locator("#load-error")).to_be_visible()
+    expect(page.locator("#export-csv")).to_be_disabled()
+    page.click("#retry-library")
+    expect(page.locator("#result-title")).to_have_text("24 matches")
+    page.route("**/api/assets/export.csv*", lambda r: r.fulfill(status=500), times=1)
+    page.click("#export-csv")
+    expect(page.locator("#toast")).to_contain_text("CSV download failed")
+    assert len(export(page)) == 24
+
+
+def test_late_detail_cannot_replace_another_asset(page):
+    held = []
+    path = re.compile(r"/api/assets/[^/?]+$")
+    page.route(path, lambda route: held.append(route), times=1)
+    with page.expect_request(path):
+        page.locator(".card").first.click()
+    page.click("#drawer-close")
+    second = page.locator(".card").nth(1)
+    title = second.locator(".title").inner_text()
+    second.click()
+    expect(page.locator(".detail-title")).to_have_text(title)
+    held[0].fulfill(status=500)
+    expect(page.locator(".detail-title")).to_have_text(title)

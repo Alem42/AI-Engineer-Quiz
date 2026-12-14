@@ -157,6 +157,16 @@ def test_export_exceeds_page_and_buffer_limits(client):
     assert all(json.loads(row["tags"]) == [] for row in rows)
 
 
+def test_spreadsheet_protection_is_optional(catalog):
+    fields = {"title": "=1+1", "description": "  +123, notes"}
+    assert catalog.patch("/api/assets/a", json=fields).status_code == 200
+    raw = next(row for row in export(catalog) if row["uuid"] == "a")
+    protected = next(row for row in export(catalog, spreadsheet_safe=True) if row["uuid"] == "a")
+    for key, value in fields.items():
+        assert raw[key] == value
+        assert protected[key] == "'" + value
+
+
 def test_edit_reindexes_title_description_and_tags(client):
     upload = client.post("/api/assets", files={"files": ("port.txt", b"logbook", "text/plain")})
     uuid = upload.json()["created"][0]["uuid"]

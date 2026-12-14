@@ -207,7 +207,14 @@ def list_assets(
     return search.search(**filters, mode=mode, limit=limit, offset=offset, include_facets=include_facets)
 
 
-def _csv_chunks(rows, user):
+def _spreadsheet_cell(value):
+    if isinstance(value, str) and (value.startswith(("\t", "\r", "\n")) or
+                                   value.lstrip().startswith(("=", "+", "-", "@"))):
+        return "'" + value
+    return value
+
+
+def _csv_chunks(rows, user, spreadsheet_safe):
     # Keep the header even for zero matches. The BOM helps spreadsheet apps detect UTF-8.
     count = 0
     with closing(rows), io.StringIO(newline="") as buffer:
@@ -215,7 +222,7 @@ def _csv_chunks(rows, user):
         writer = csv.writer(buffer)
         writer.writerow(column[0] for column in rows.description)
         for row in rows:
-            writer.writerow(row)
+            writer.writerow(map(_spreadsheet_cell, row) if spreadsheet_safe else row)
             count += 1
             if buffer.tell() >= 64 * 1024:
                 yield buffer.getvalue()
@@ -227,9 +234,11 @@ def _csv_chunks(rows, user):
 
 
 @app.get("/api/assets/export.csv")
-def export_assets(filters: dict = Depends(asset_filters), user: dict = Depends(require_user)):
+def export_assets(filters: dict = Depends(asset_filters), user: dict = Depends(require_user),
+                  spreadsheet_safe: bool = False):
+    """Export every keyword match. Optionally escape formula-like spreadsheet values."""
     return StreamingResponse(
-        _csv_chunks(search.export_rows(**filters), user),
+        _csv_chunks(search.export_rows(**filters), user, spreadsheet_safe),
         media_type="text/csv",
         headers={"Content-Disposition": 'attachment; filename="assets.csv"',
                  "Cache-Control": "no-store"},

@@ -15,7 +15,7 @@ async function api(path, { raw = false, json, ...opts } = {}) {
   if (!res.ok) {
     const { detail } = await res.json().catch(() => ({}));
     const message = res.status < 500 && typeof detail === "string" ? detail : "Please try again.";
-    throw new Error(message);
+    throw Object.assign(new Error(message), { status: res.status });
   }
   return raw ? res : res.json();
 }
@@ -61,7 +61,8 @@ function logout(expired = false) {
   localStorage.removeItem("keepstack_token"); state.token = null; state.user = null;
   if (expired) sessionStorage.setItem("keepstack_expired", "1");
   // Drop open dialogs, pending work and filters before the next user signs in.
-  location.replace(location.pathname);
+  history.replaceState(null, "", location.pathname);
+  location.reload();
 }
 
 function enterApp() {
@@ -69,6 +70,10 @@ function enterApp() {
   $("#user-label").textContent = `${state.user.username} (${state.user.role})`;
   const isAdmin = state.user.role === "admin";
   $$(".admin-only").forEach(el => el.classList.toggle("hidden", !isAdmin));
+  const viewer = state.user.role === "viewer";
+  $("#btn-upload").classList.toggle("hidden", viewer);
+  $("#btn-new-collection").classList.toggle("hidden", viewer);
+  restoreFilters();
   $('.nav-item[data-view="library"]').click();
 }
 
@@ -79,7 +84,7 @@ $$(".nav-item").forEach(btn => btn.addEventListener("click", () => {
   $$(".view").forEach(v => v.classList.add("hidden"));
   $("#view-" + (view === "library" ? "library" : view)).classList.remove("hidden");
   $("#facets").classList.toggle("hidden", view !== "library");
-  if (view === "library") { loadFilterOptions(); loadLibrary(); }
+  if (view === "library") { loadFilterOptions(); loadLibrary(currentPage); }
   if (view === "collections") loadCollections();
   if (view === "dashboard") loadDashboard();
   if (view === "users") loadUsers();
@@ -87,10 +92,11 @@ $$(".nav-item").forEach(btn => btn.addEventListener("click", () => {
 }));
 
 // ---------- library / search ----------
-const PAGE_SIZE = 12;
 const tags = { include: new Set(), exclude: new Set() };
 let searchTimer, libraryRequest, optionsRequest;
 let currentPage = 1, resultsReady = false, exporting = false;
+let facets, tagChoices = [], displayedItems = [], tableView = false;
+let exportLabel = "Export all as CSV";
 
 function filterParams() {
   const params = new URLSearchParams({ sort: $("#sort").value });
@@ -104,6 +110,51 @@ function filterParams() {
   return params;
 }
 
+// Keep reloadable filters in the URL fragment. Never include credentials.
+function syncFilters() {
+  const params = filterParams();
+  if (params.get("sort") === "newest") params.delete("sort");
+  if (currentPage > 1) params.set("page", currentPage);
+  if ($("#page-size").value !== "12") params.set("size", $("#page-size").value);
+  if (tableView) params.set("view", "table");
+  const hash = params.toString();
+  history.replaceState(null, "", location.pathname + (hash ? "#" + hash : ""));
+}
+
+function restoreFilters() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  $("#search").value = (params.get("q") || "").slice(0, 1024);
+  for (const [id, key] of [["sort", "sort"], ["page-size", "size"]]) {
+    const select = $("#" + id);
+    select.value = params.get(key) || "";
+    if (!select.value) select.selectedIndex = 0;
+  }
+  for (const [id, key] of [["collection-filter", "collection_id"], ["media-filter", "media_type"]]) {
+    const select = $("#" + id);
+    let value = params.get(key) || "";
+    if (key === "collection_id" && !/^[1-9]\d{0,17}$/.test(value)) value = "";
+    if (value && ![...select.options].some(o => o.value === value)) {
+      select.add(new Option(key === "collection_id" ? "Collection #" + value : value, value));
+    }
+    select.value = value;
+  }
+  for (const [kind, names] of Object.entries(tags)) {
+    names.clear();
+    for (const raw of params.getAll(kind + "_tag")) {
+      if (raw.trim()) names.add(raw.trim().toLowerCase());
+    }
+  }
+  const page = Number(params.get("page"));
+  currentPage = Number.isSafeInteger(page) && page > 0 ? page : 1;
+  tableView = params.get("view") === "table";
+}
+
+window.addEventListener("hashchange", () => {
+  if (!state.user) return;
+  restoreFilters();
+  $('.nav-item[data-view="library"]').click();
+});
+
 function setCollectionOptions(collections) {
   const select = $("#collection-filter");
   const value = select.value;
@@ -115,6 +166,7 @@ function setCollectionOptions(collections) {
 }
 
 async function loadFilterOptions() {
+  facets = null;
   optionsRequest?.abort();
   optionsRequest = new AbortController();
   const { signal } = optionsRequest;
@@ -125,7 +177,8 @@ async function loadFilterOptions() {
     ]);
     if (signal.aborted) return;
     setCollectionOptions(collections.collections);
-    $("#tag-options").replaceChildren(...tagList.tags.map(t => new Option(t.name, t.name)));
+    tagChoices = tagList.tags.map(t => t.name);
+    if (document.activeElement?.matches(".tag-entry input")) document.activeElement.oninput();
   } catch {
     if (!signal.aborted) $("#options-error").classList.remove("hidden");
   }
@@ -147,20 +200,61 @@ function renderActiveFilters() {
   const active = chips.childElementCount || $("#search").value ||
     $("#collection-filter").value || $("#media-filter").value;
   $("#active-filters").classList.toggle("hidden", !active);
+  const conflicts = [...tags.include].filter(name => tags.exclude.has(name));
+  $("#empty-reason").textContent = conflicts.length
+    ? "Both required and excluded: " + conflicts.join(", ") + ". Remove one of the conflicting filters."
+    : active ? "No matching assets. Try changing your filters or search terms." : "Your library is empty.";
+  $("#reset-empty").classList.toggle("hidden", !active);
 }
 
 for (const [kind, names] of Object.entries(tags)) {
-  $("#" + kind + "-form").onsubmit = e => {
+  const form = $("#" + kind + "-form");
+  const input = $("#" + kind + "-tag");
+  const menu = $("#" + kind + "-options");
+  menu.onmousedown = e => e.preventDefault();
+  const close = () => menu.classList.add("hidden");
+  function showChoices() {
+    const term = input.value.trim().toLowerCase();
+    const choices = tagChoices.filter(name => name.includes(term)).slice(0, 60);
+    menu.replaceChildren(...choices.map(name => {
+      const option = document.createElement("button");
+      option.type = "button";
+      option.textContent = name;
+      option.setAttribute("aria-pressed", names.has(name));
+      option.onclick = () => {
+        if (names.has(name)) names.delete(name);
+        else names.add(name);
+        input.value = "";
+        input.focus();
+        close();
+        loadLibrary();
+      };
+      return option;
+    }));
+    menu.classList.toggle("hidden", !choices.length);
+  }
+  input.onfocus = input.oninput = input.onclick = showChoices;
+  form.onfocusout = e => { if (!form.contains(e.relatedTarget)) close(); };
+  form.onkeydown = e => {
+    if (e.key === "Escape") { input.focus(); close(); }
+    if (e.key === "ArrowDown" && e.target === input) {
+      e.preventDefault();
+      showChoices();
+      menu.firstElementChild?.focus();
+    }
+  };
+  form.onsubmit = e => {
     e.preventDefault();
-    const input = $("#" + kind + "-tag");
     const name = input.value.trim().toLowerCase();
     if (!name) return;
     names.add(name);
     input.value = "";
     input.focus();
+    close();
     loadLibrary();
   };
 }
+$("#reset-empty").onclick = () => $("#clear-filters").click();
 $("#clear-filters").onclick = () => {
   tags.include.clear();
   tags.exclude.clear();
@@ -170,10 +264,13 @@ $("#clear-filters").onclick = () => {
   loadLibrary();
 };
 $("#search").oninput = () => {
-  if ($("#view-library").classList.contains("hidden")) $('.nav-item[data-view="library"]').click();
+  if ($("#view-library").classList.contains("hidden")) {
+    currentPage = 1;
+    $('.nav-item[data-view="library"]').click();
+  }
   else loadLibrary(1, 220);
 };
-for (const id of ["collection-filter", "media-filter", "sort"]) {
+for (const id of ["collection-filter", "media-filter", "sort", "page-size"]) {
   $("#" + id).onchange = () => loadLibrary();
 }
 $("#prev-page").onclick = () => loadLibrary(currentPage - 1);
@@ -188,11 +285,15 @@ function loadLibrary(page = 1, delay = 0) {
   libraryRequest = new AbortController();
   currentPage = page;
   resultsReady = false;
+  syncFilters();
   renderActiveFilters();
   $("#grid").replaceChildren();
+  displayedItems = [];
   $("#empty").classList.add("hidden");
   $("#load-error").classList.add("hidden");
   $("#result-title").textContent = "Loading…";
+  exportLabel = "Export all as CSV";
+  if (!exporting) $("#export-csv span").textContent = exportLabel;
   $("#page-info").textContent = "";
   $("#prev-page").disabled = $("#next-page").disabled = $("#export-csv").disabled = true;
   searchTimer = setTimeout(fetchPage, delay, page, libraryRequest.signal);
@@ -200,24 +301,29 @@ function loadLibrary(page = 1, delay = 0) {
 
 async function fetchPage(page, signal) {
   const params = filterParams();
-  params.set("limit", PAGE_SIZE);
-  params.set("offset", (page - 1) * PAGE_SIZE);
+  const size = Number($("#page-size").value);
+  params.set("limit", size);
+  params.set("offset", (page - 1) * size);
+  if (facets) params.set("include_facets", "false");
   try {
     const data = await api("/api/assets?" + params, { signal });
     if (signal.aborted) return;
-    const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
+    const pages = Math.max(1, Math.ceil(data.total / size));
     if (page > pages) return loadLibrary(pages); // An edit removed the last result on this page.
-    renderFacets(data.facets);
+    facets = data.facets || facets;
+    if (facets) renderFacets(facets);
     renderGrid(data.items);
     $("#result-title").textContent = data.total + (data.total === 1 ? " match" : " matches");
     $("#page-info").textContent = page + " / " + pages;
     $("#prev-page").disabled = page === 1;
     $("#next-page").disabled = page === pages;
     resultsReady = true;
+    exportLabel = "Export all " + data.total + " as CSV";
+    if (!exporting) $("#export-csv span").textContent = exportLabel;
     $("#export-csv").disabled = exporting;
-  } catch {
+  } catch (error) {
     if (signal.aborted) return;
-    $("#result-title").textContent = "Results unavailable";
+    $("#result-title").textContent = error.status === 422 ? error.message : "Results unavailable";
     $("#load-error").classList.remove("hidden");
   }
 }
@@ -226,30 +332,76 @@ $("#export-csv").onclick = async () => {
   const button = $("#export-csv");
   exporting = button.disabled = true;
   $("span", button).textContent = "Exporting…";
+  $("#export-options").open = false;
   try {
     const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "_");
-    await downloadFile("/api/assets/export.csv?" + filterParams(), `assets_${stamp}Z.csv`, { csv: true });
+    const params = filterParams();
+    if ($("#spreadsheet-safe").checked) params.set("spreadsheet_safe", "true");
+    await downloadFile("/api/assets/export.csv?" + params, `assets_${stamp}Z.csv`, { csv: true });
   } catch {
     toast("CSV download failed. Please try again.", "err");
   } finally {
     exporting = false;
     button.disabled = !resultsReady;
-    $("span", button).textContent = "Export all as CSV";
+    $("span", button).textContent = exportLabel;
   }
 };
 
+document.addEventListener("click", e => {
+  if (!e.target.closest("#export-options")) $("#export-options").open = false;
+});
+
+function setLayout(table) {
+  tableView = table;
+  syncFilters();
+  if (resultsReady) renderGrid(displayedItems);
+}
+$("#show-cards").onclick = () => setLayout(false);
+$("#show-list").onclick = () => setLayout(true);
+
 function renderGrid(items) {
+  displayedItems = items;
+  const grid = $("#grid");
   $("#empty").classList.toggle("hidden", items.length > 0);
-  $("#grid").innerHTML = items.map(a => `
-    <div class="card" data-uuid="${a.uuid}">
-      <img class="thumb" loading="lazy" src="/api/assets/${a.uuid}/thumb" alt="${esc(a.alt_text || a.title)}">
-      <div class="meta">
-        <span class="title" title="${esc(a.title)}">${esc(a.title)}</span>
-        <span class="sub"><span class="badge">${esc(a.media_type)}</span><span>${fmtBytes(a.size)}</span></span>
-        <time class="sub" datetime="${esc(a.created_at)}" title="Created ${esc(a.created_at)}">${new Date(a.created_at).toLocaleString()}</time>
-      </div>
-    </div>`).join("");
-  $$("#grid .card").forEach(c => c.addEventListener("click", () => openAsset(c.dataset.uuid)));
+  $("#show-cards").setAttribute("aria-pressed", !tableView);
+  $("#show-list").setAttribute("aria-pressed", tableView);
+  grid.classList.toggle("list-mode", tableView);
+  const words = $("#search").value.match(/[\p{L}\p{N}]+/gu);
+  // Match literal alphanumeric terms against raw text, then escape each segment.
+  const keyword = words && new RegExp("(" + words.join("|") + ")", "giu");
+  function highlight(text) {
+    if (!keyword || !text) return esc(text);
+    return text.split(keyword).map((part, i) => i % 2 ? `<mark>${esc(part)}</mark>` : esc(part)).join("");
+  }
+  const html = items.map(a => {
+    const title = highlight(a.title || a.filename);
+    const image = `<img class="thumb" loading="lazy" src="/api/assets/${encodeURIComponent(a.uuid)}/thumb" alt="">`;
+    const media = `<span class="badge">${esc(a.media_type)}</span>`;
+    const date = `<time datetime="${esc(a.created_at)}" title="Created ${esc(a.created_at)}">${new Date(a.created_at).toLocaleString()}</time>`;
+    const names = [...a.tags].sort((x, y) => Number(tags.include.has(y)) - Number(tags.include.has(x)));
+    const visible = tableView ? names : names.slice(0, 3);
+    const labels = visible.map(t => `<span>${highlight(t)}</span>`).join("");
+    const more = names.length > visible.length ? `<span>+${names.length - visible.length}</span>` : "";
+    const badges = `<span class="card-tags" title="${esc(names.join(", "))}">${labels}${more}</span>`;
+    if (tableView) return `<tr data-uuid="${esc(a.uuid)}">
+      <td><button class="row-title">${image}<span>${title}<small>${highlight(a.filename)}</small></span></button></td>
+      <td>${media}</td><td>${badges}</td><td>${fmtBytes(a.size)}</td><td>${date}</td></tr>`;
+    return `<button class="card" data-uuid="${esc(a.uuid)}">${image}
+      <span class="meta">
+        <span class="title" title="${esc(a.title)}">${title}</span>
+        <span class="sub">${media}<span>${fmtBytes(a.size)}</span></span>
+        <span class="sub">${date}</span>
+        ${names.length ? badges : ""}
+      </span>
+    </button>`;
+  }).join("");
+  grid.innerHTML = tableView && items.length
+    ? `<table class="table"><thead><tr><th>Asset</th><th>Type</th><th>Tags</th><th>Size</th><th>Created</th></tr></thead><tbody>${html}</tbody></table>`
+    : html;
+  $$("[data-uuid]", grid).forEach(el => el.onclick = () => openAsset(el.dataset.uuid));
+  $$("img", grid).forEach(img => {
+    img.onerror = () => { img.alt = "Preview unavailable"; img.classList.add("unavailable"); };
+  });
 }
 
 function renderFacets(facets) {
@@ -330,6 +482,7 @@ async function loadCollections() {
   $$("#collection-list .collection-card").forEach(card => card.addEventListener("click", () => {
     setCollectionOptions(data.collections);
     $("#collection-filter").value = card.dataset.id;
+    currentPage = 1;
     $('.nav-item[data-view="library"]').click();
   }));
 }

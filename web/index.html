@@ -30,7 +30,7 @@
         <strong>Keepstack</strong>
       </div>
       <div class="search-box">
-        <input type="search" id="search" aria-label="Search assets" placeholder="Search titles, tags, filenames and metadata…">
+        <input type="search" id="search" maxlength="1024" aria-label="Search assets" placeholder="Search titles, tags, filenames and metadata…">
       </div>
       <div class="topbar-right">
         <button id="btn-upload" class="btn btn-primary">Upload</button>
@@ -71,12 +71,23 @@
                 <option value="name">Name</option>
                 <option value="largest">Largest</option>
               </select>
+              <div class="export-controls">
               <button class="btn btn-primary" id="export-csv" disabled>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                   <path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/>
                 </svg>
                 <span>Export all as CSV</span>
               </button>
+              <details id="export-options">
+                <summary aria-label="CSV options" title="CSV options">
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+                </summary>
+                <div>
+                  <label><input type="checkbox" id="spreadsheet-safe"> Protect spreadsheet cells</label>
+                  <p class="muted">Prefix formula-like values with an apostrophe. Leave unchecked to keep original text.</p>
+                </div>
+              </details>
+              </div>
             </div>
           </div>
           <section class="filters" aria-label="Asset filters">
@@ -89,18 +100,19 @@
             <form id="include-form">
               <label for="include-tag">Include all tags</label>
               <div class="tag-entry">
-                <input id="include-tag" list="tag-options" placeholder="Enter tag" autocomplete="off">
+                <input id="include-tag" placeholder="Find a tag" autocomplete="off" aria-controls="include-options">
                 <button aria-label="Add required tag">Add</button>
               </div>
+              <div class="tag-options hidden" id="include-options" role="group" aria-label="Required tag choices"></div>
             </form>
             <form id="exclude-form">
               <label for="exclude-tag">Exclude any tag</label>
               <div class="tag-entry">
-                <input id="exclude-tag" list="tag-options" placeholder="Enter tag" autocomplete="off">
+                <input id="exclude-tag" placeholder="Find a tag" autocomplete="off" aria-controls="exclude-options">
                 <button aria-label="Add excluded tag">Add</button>
               </div>
+              <div class="tag-options hidden" id="exclude-options" role="group" aria-label="Excluded tag choices"></div>
             </form>
-            <datalist id="tag-options"></datalist>
             <div id="active-filters" class="hidden">
               <div id="filter-chips"></div>
               <button class="btn btn-ghost" id="clear-filters">Clear filters</button>
@@ -110,15 +122,34 @@
             Could not load filter options. <button class="btn" id="retry-options">Retry</button>
           </div>
           <div class="result-bar">
-            <strong id="result-title" role="status"></strong>
+            <div class="result-summary">
+              <strong id="result-title" role="status"></strong>
+              <div class="view-switch" role="group" aria-label="Layout">
+                <button aria-label="Card view" title="Card view" id="show-cards" aria-pressed="true">
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1 1h5v5H1zM10 1h5v5h-5zM1 10h5v5H1zM10 10h5v5h-5z"/></svg>
+                </button>
+                <button aria-label="Table view" title="Table view" id="show-list" aria-pressed="false">
+                  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1 3h3m2 0h9M1 8h3m2 0h9M1 13h3m2 0h9"/></svg>
+                </button>
+              </div>
+            </div>
             <nav class="pagination" aria-label="Results pages">
+              <select id="page-size" aria-label="Page size">
+                <option value="12">12 per page</option>
+                <option value="24">24 per page</option>
+                <option value="48">48 per page</option>
+                <option value="96">96 per page</option>
+              </select>
               <button class="btn" id="prev-page" disabled>Previous</button>
               <span id="page-info"></span>
               <button class="btn" id="next-page" disabled>Next</button>
             </nav>
           </div>
           <div id="grid" class="grid"></div>
-          <div id="empty" class="empty hidden">No matching assets. Try changing the filters or search terms.</div>
+          <div id="empty" class="empty hidden">
+            <p id="empty-reason">No matching assets.</p>
+            <button class="btn" id="reset-empty">Clear filters</button>
+          </div>
           <div id="load-error" class="empty hidden" role="alert">
             Could not load assets. <button class="btn" id="retry-library">Retry</button>
           </div>
