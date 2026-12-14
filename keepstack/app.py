@@ -6,6 +6,7 @@ single-page web client is served from the ``web/`` directory at the root.
 """
 from __future__ import annotations
 
+import csv
 import io
 import ipaddress
 import json
@@ -15,7 +16,7 @@ from typing import Literal, Optional
 from fastapi import (Body, Depends, FastAPI, File, Form, HTTPException, Query,
                      Request, UploadFile)
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
-                               PlainTextResponse, Response)
+                               PlainTextResponse, Response, StreamingResponse)
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, ingest, search, standards, storage, thumbnails
@@ -199,6 +200,32 @@ def list_assets(
     return search.search(**filters, mode=mode, limit=limit, offset=offset)
 
 
+def _csv_chunks(rows):
+    # Keep the header even for zero matches. The BOM helps spreadsheet apps detect UTF-8.
+    with io.StringIO(newline="") as buffer:
+        buffer.write("\ufeff")
+        writer = csv.writer(buffer)
+        writer.writerow(column[0] for column in rows.description)
+        for row in rows:
+            writer.writerow(row)
+            if buffer.tell() >= 64 * 1024:
+                yield buffer.getvalue()
+                buffer.seek(0)
+                buffer.truncate()
+        if buffer.tell():
+            yield buffer.getvalue()
+
+
+@app.get("/api/assets/export.csv")
+def export_assets(filters: dict = Depends(asset_filters), user: dict = Depends(require_user)):
+    return StreamingResponse(
+        _csv_chunks(search.export_rows(**filters)),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="assets.csv"',
+                 "Cache-Control": "no-store"},
+    )
+
+
 def _get_asset_or_404(uuid: str) -> dict:
     row = get_conn().execute("SELECT * FROM assets WHERE uuid = ?", (uuid,)).fetchone()
     if not row:
@@ -316,7 +343,7 @@ def add_tag(uuid: str, request: Request, body: dict = Body(...),
     return {"ok": True}
 
 
-@app.delete("/api/assets/{uuid}/tags/{name}")
+@app.delete("/api/assets/{uuid}/tags/{name:path}")
 def remove_tag(uuid: str, name: str, user: dict = Depends(require_role("contributor"))):
     a = _get_asset_or_404(uuid)
     with transaction() as conn:

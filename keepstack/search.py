@@ -10,6 +10,7 @@ Facet counts cover the full active catalog, independent of the result total.
 """
 from __future__ import annotations
 
+import sqlite3
 from typing import Optional, Sequence
 
 from . import ai
@@ -95,6 +96,20 @@ def search(*, q: str = "", mode: str = "keyword", limit: int = 60, offset: int =
         "facets": _facets("active"),
         "mode": mode,
     }
+
+
+def export_rows(**filters) -> sqlite3.Cursor:
+    """Use the same ordered matches without paging or loading asset blobs."""
+    where, params, order = _query_parts(**filters)
+    return get_conn().execute(
+        f"""SELECT a.uuid, a.title, a.description, a.filename, a.media_type,
+                   (SELECT json_group_array(name) FROM (
+                       SELECT t.name FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+                       WHERE at.asset_id = a.id ORDER BY t.name
+                   )) AS tags, a.created_at
+            FROM assets a WHERE {where} ORDER BY {order}""",
+        params,
+    )
 
 
 def _semantic_search(q, where, params, limit, offset) -> dict:
