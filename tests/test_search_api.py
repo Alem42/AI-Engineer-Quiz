@@ -170,3 +170,10 @@ def test_edit_reindexes_title_description_and_tags(client):
     assert export(client, q="pier") == []
     assert page(client, include_tag=name)["total"] == 0
     assert json.loads(export(client, q="jetty")[0]["tags"]) == []
+
+    # Browsers normalize ".." in paths. The UI deletes by query parameter instead.
+    assert client.post(f"{path}/tags", json={"name": ".."}).status_code == 200
+    assert page(client, include_tag="..")["total"] == 1
+    assert client.delete(f"{path}/tags", params={"name": ".."}).status_code == 200
+    assert page(client, include_tag="..")["total"] == 0
+    assert page(client)["total"] == 1
