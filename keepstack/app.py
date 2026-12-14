@@ -10,7 +10,7 @@ import csv
 import io
 import ipaddress
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from html import escape
 from pathlib import Path
 from typing import Literal, Optional
@@ -179,7 +179,7 @@ def upload_assets(
 
 
 def asset_filters(
-    q: str = "",
+    q: str = Query("", max_length=1024),
     media_type: Optional[str] = None,
     tag: list[str] = Query(default=[]),
     include_tag: list[str] = Query(default=[]),
@@ -189,6 +189,8 @@ def asset_filters(
     status: Literal["active"] = "active",
 ) -> dict:
     """Repeated tag parameters preserve spaces and punctuation in individual names."""
+    if len(tag) + len(include_tag) + len(exclude_tag) > 100:
+        raise HTTPException(422, "Use at most 100 tag filters")
     return dict(q=q, media_type=media_type, collection_id=collection_id, sort=sort,
                 include_tags=tag + include_tag, exclude_tags=exclude_tag)
 
@@ -197,33 +199,37 @@ def asset_filters(
 def list_assets(
     filters: dict = Depends(asset_filters),
     mode: Literal["keyword", "semantic"] = "keyword",
+    include_facets: bool = True,
     limit: int = Query(60, ge=1, le=200),
     offset: int = Query(0, ge=0, le=2**63 - 1),
     user: dict = Depends(require_user),
 ):
-    return search.search(**filters, mode=mode, limit=limit, offset=offset)
+    return search.search(**filters, mode=mode, limit=limit, offset=offset, include_facets=include_facets)
 
 
-def _csv_chunks(rows):
+def _csv_chunks(rows, user):
     # Keep the header even for zero matches. The BOM helps spreadsheet apps detect UTF-8.
-    with io.StringIO(newline="") as buffer:
+    count = 0
+    with closing(rows), io.StringIO(newline="") as buffer:
         buffer.write("\ufeff")
         writer = csv.writer(buffer)
         writer.writerow(column[0] for column in rows.description)
         for row in rows:
             writer.writerow(row)
+            count += 1
             if buffer.tell() >= 64 * 1024:
                 yield buffer.getvalue()
                 buffer.seek(0)
                 buffer.truncate()
         if buffer.tell():
             yield buffer.getvalue()
+    log("asset.export", user=user, target_type="asset", detail=f"{count} rows")
 
 
 @app.get("/api/assets/export.csv")
 def export_assets(filters: dict = Depends(asset_filters), user: dict = Depends(require_user)):
     return StreamingResponse(
-        _csv_chunks(search.export_rows(**filters)),
+        _csv_chunks(search.export_rows(**filters), user),
         media_type="text/csv",
         headers={"Content-Disposition": 'attachment; filename="assets.csv"',
                  "Cache-Control": "no-store"},

@@ -102,7 +102,8 @@ def test_keyword_and_tag_edges(catalog):
 
 def test_invalid_parameters(client):
     for params in ({"limit": 0}, {"limit": -1}, {"limit": 201}, {"offset": -1},
-                   {"offset": 2**63}, {"offset": "x"}, {"sort": "bad"}, {"status": "deleted"}):
+                   {"offset": 2**63}, {"offset": "x"}, {"sort": "bad"}, {"status": "deleted"},
+                   {"q": "a" * 1025}, {"include_tag": ["a"] * 101}):
         assert client.get("/api/assets", params=params).status_code == 422
 
 
@@ -131,6 +132,17 @@ def test_export_auth_and_empty_header(catalog):
     catalog.headers.pop("Authorization")
     for path in ("/api/assets", "/api/assets/export.csv"):
         assert catalog.get(path).status_code == 401
+
+
+def test_list_projection_and_export_audit(catalog):
+    data = page(catalog, **FILTERS, include_facets=False)
+    assert data["facets"] is None
+    assert data["items"][0]["tags"] == ["approved", "campaign"]
+    assert "embedding" not in data["items"][0]
+    assert len(export(catalog, **FILTERS)) == 5
+    event = catalog.get("/api/audit").json()["entries"][0]
+    assert event["action"] == "asset.export"
+    assert event["detail"] == "5 rows" and event["username"] == config.admin_user
 
 
 def test_export_exceeds_page_and_buffer_limits(client):

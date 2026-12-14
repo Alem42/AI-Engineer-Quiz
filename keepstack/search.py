@@ -10,6 +10,7 @@ Facet counts cover the full active catalog, independent of the result total.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import Optional, Sequence
 
@@ -22,6 +23,13 @@ SORTS = {
     "name": "a.title ASC, a.id ASC",
     "largest": "a.size DESC, a.id DESC",
 }
+
+CARD_FIELDS = ("id", "uuid", "title", "filename", "media_type", "mime_type", "ext",
+               "size", "width", "height", "alt_text", "status", "created_at")
+TAG_LIST = """(SELECT json_group_array(name) FROM (
+                  SELECT t.name FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+                  WHERE at.asset_id = a.id ORDER BY t.name
+              )) AS tags"""
 
 
 def _fts_query(q: str) -> str:
@@ -59,12 +67,14 @@ def _query_parts(
 
     required = {t.strip().lower() for t in (*include_tags, tag or "") if t.strip()}
     excluded = {t.strip().lower() for t in exclude_tags if t.strip()}
+    if required & excluded:
+        return "0", [], SORTS[sort]
     for names, exclude in ((required, False), (excluded, True)):
         if not names:
             continue
         slots = ", ".join("?" for _ in names)
         matches = f"""SELECT at.asset_id FROM asset_tags at
-                      JOIN tags t ON t.id = at.tag_id WHERE t.name IN ({slots})"""
+                      WHERE at.tag_id IN (SELECT id FROM tags WHERE name IN ({slots}))"""
         params.extend(sorted(names))
         if exclude:
             where.append(f"a.id NOT IN ({matches})")
@@ -77,7 +87,7 @@ def _query_parts(
 
 
 def search(*, q: str = "", mode: str = "keyword", limit: int = 60, offset: int = 0,
-           **filters) -> dict:
+           include_facets: bool = True, **filters) -> dict:
     conn = get_conn()
     if mode == "semantic" and q.strip():
         where, params, _ = _query_parts(**filters)
@@ -85,15 +95,16 @@ def search(*, q: str = "", mode: str = "keyword", limit: int = 60, offset: int =
 
     where, params, order = _query_parts(q=q, **filters)
     total = conn.execute(f"SELECT COUNT(*) FROM assets a WHERE {where}", params).fetchone()[0]
+    fields = ", ".join(f"a.{name}" for name in CARD_FIELDS)
     rows = conn.execute(
-        f"SELECT a.* FROM assets a WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+        f"SELECT {fields}, {TAG_LIST} FROM assets a WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
         [*params, limit, offset],
     ).fetchall()
 
     return {
         "total": total,
-        "items": [_card(dict(r)) for r in rows],
-        "facets": _facets("active"),
+        "items": [dict(r, tags=json.loads(r["tags"])) for r in rows],
+        "facets": _facets("active") if include_facets else None,
         "mode": mode,
     }
 
@@ -103,10 +114,7 @@ def export_rows(**filters) -> sqlite3.Cursor:
     where, params, order = _query_parts(**filters)
     return get_conn().execute(
         f"""SELECT a.uuid, a.title, a.description, a.filename, a.media_type,
-                   (SELECT json_group_array(name) FROM (
-                       SELECT t.name FROM asset_tags at JOIN tags t ON t.id = at.tag_id
-                       WHERE at.asset_id = a.id ORDER BY t.name
-                   )) AS tags, a.created_at
+                   {TAG_LIST}, a.created_at
             FROM assets a WHERE {where} ORDER BY {order}""",
         params,
     )
@@ -173,18 +181,4 @@ def _facets(status: str) -> dict:
 
 def _card(a: dict) -> dict:
     """Compact asset representation for grid/list views."""
-    return {
-        "id": a["id"],
-        "uuid": a["uuid"],
-        "title": a["title"],
-        "filename": a["filename"],
-        "media_type": a["media_type"],
-        "mime_type": a["mime_type"],
-        "ext": a["ext"],
-        "size": a["size"],
-        "width": a["width"],
-        "height": a["height"],
-        "alt_text": a["alt_text"],
-        "status": a["status"],
-        "created_at": a["created_at"],
-    }
+    return {key: a[key] for key in CARD_FIELDS}
