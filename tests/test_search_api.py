@@ -177,3 +177,69 @@ def test_edit_reindexes_title_description_and_tags(client):
     assert client.delete(f"{path}/tags", params={"name": ".."}).status_code == 200
     assert page(client, include_tag="..")["total"] == 0
     assert page(client)["total"] == 1
+
+
+def test_index_failure_rolls_back_edits(catalog, monkeypatch):
+    update = ingest.update_fts
+
+    def fail_after_reindex(conn, asset_id):
+        update(conn, asset_id)
+        raise RuntimeError("Index write failed")
+
+    monkeypatch.setattr(ingest, "update_fts", fail_after_reindex)
+    path = "/api/assets/a"
+    with pytest.raises(RuntimeError, match="Index write failed"):
+        catalog.patch(path, json={"title": "Replacement"})
+    with pytest.raises(RuntimeError, match="Index write failed"):
+        catalog.delete(path + "/tags", params={"name": "campaign"})
+    assert page(catalog, q="replacement")["total"] == 0
+    rows = export(catalog, **FILTERS)
+    assert next(row for row in rows if row["uuid"] == "a")["title"] == "Harbor"
+
+
+def test_counts_and_suggestions_ignore_deleted_assets(catalog):
+    def counts():
+        return catalog.get("/api/collections").json()["collections"][0]["asset_count"]
+
+    before = counts()
+    assert before == page(catalog, collection_id=1)["total"]
+    assert catalog.delete("/api/assets/private").status_code == 200
+    assert counts() == before - 1 == page(catalog, collection_id=1)["total"]
+    assert catalog.delete("/api/assets/unfinished/tags/draft").status_code == 200
+    suggestions = {r["name"]: r["c"] for r in catalog.get("/api/tags").json()["tags"]}
+    assert "draft" not in suggestions and "internal" not in suggestions
+    assert suggestions["approved"] == page(catalog, include_tag="approved")["total"]
+    assert catalog.get("/api/stats").json()["tags"] == len(suggestions)
+
+
+def test_original_and_embedding_after_tag_removal(client):
+    payload = b'{"port":"bay"}'
+    upload = client.post("/api/assets", files={"files": ("notes.json", payload, "application/json")})
+    path = "/api/assets/" + upload.json()["created"][0]["uuid"]
+    assert client.get(path + "/file").content == payload
+
+    def vector():
+        return db.get_conn().execute("SELECT embedding FROM assets").fetchone()[0]
+
+    initial = vector()
+    assert client.post(path + "/tags", json={"name": "pier"}).status_code == 200
+    assert vector() != initial
+    assert client.delete(path + "/tags/pier").status_code == 200
+    assert vector() == initial
+    client.headers.pop("Authorization")
+    assert client.get(path + "/file").status_code == 401
+
+
+def test_seed_repeatable_with_mixed_media(client):
+    from keepstack.seed import run_seed
+
+    run_seed()
+    first = client.get("/api/collections").json()["collections"]
+    rows = export(client)
+    run_seed()
+    assert len(first) == 3
+    assert client.get("/api/collections").json()["collections"] == first
+    assert len(rows) == 24 and rows == export(client)
+    assert {row["media_type"] for row in rows} == {"document", "image", "audio"}
+    cid = next(c["id"] for c in first if c["name"] == "Environment & Survey")
+    assert len(export(client, **dict(FILTERS, collection_id=cid))) == 3

@@ -10,6 +10,8 @@ import csv
 import io
 import ipaddress
 import json
+from contextlib import asynccontextmanager
+from html import escape
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -29,14 +31,11 @@ from .db import get_conn, init_db, transaction
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
-app = FastAPI(title="Keepstack DAM", version="0.1.0")
-
-
 # ---------------------------------------------------------------------------
 # Bootstrap
 # ---------------------------------------------------------------------------
-@app.on_event("startup")
-def _startup() -> None:
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     init_db()
     conn = get_conn()
     has_users = conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
@@ -48,6 +47,10 @@ def _startup() -> None:
              hash_password(config.admin_password), "admin", now_iso()),
         )
         conn.commit()
+    yield
+
+
+app = FastAPI(title="Keepstack DAM", version=__version__, lifespan=lifespan)
 
 
 # ---------------------------------------------------------------------------
@@ -154,16 +157,17 @@ def _user_public(u: dict) -> dict:
 # Assets
 # ---------------------------------------------------------------------------
 @app.post("/api/assets")
-async def upload_assets(
+def upload_assets(
     request: Request,
     files: list[UploadFile] = File(...),
     run_ai: bool = Form(True),
     user: dict = Depends(require_role("contributor")),
 ):
+    if any(f.size is not None and f.size > config.max_upload_mb * 1024**2 for f in files):
+        raise HTTPException(413, f"File exceeds {config.max_upload_mb} MB")
     results = []
     for f in files:
-        data = await f.read()
-        asset = ingest.ingest_stream(io.BytesIO(data), f.filename or "upload.bin",
+        asset = ingest.ingest_stream(f.file, f.filename or "upload.bin",
                                      user=user, run_ai=run_ai)
         if not asset.get("duplicate"):
             log("asset.create", user=user, target_type="asset", target_id=asset["uuid"],
@@ -273,8 +277,8 @@ def update_asset(uuid: str, request: Request, body: dict = Body(...),
         vals.extend([now_iso(), a["id"]])
         with transaction() as conn:
             conn.execute(f"UPDATE assets SET {', '.join(sets)} WHERE id = ?", vals)
-        ingest.reindex_fts(a["id"])
-        ingest.reindex_embedding(a["id"])
+            ingest.update_fts(conn, a["id"])
+        ingest.refresh_embedding(a["id"])
         log("asset.update", user=user, target_type="asset", target_id=uuid,
             detail=",".join(body.keys()), ip=client_ip(request))
     return asset_detail(uuid, user)
@@ -329,29 +333,35 @@ def asset_similar(uuid: str, user: dict = Depends(require_user)):
 def add_tag(uuid: str, request: Request, body: dict = Body(...),
             user: dict = Depends(require_role("contributor"))):
     a = _get_asset_or_404(uuid)
-    name = (body.get("name") or "").strip().lower()
-    if not name:
+    name = body.get("name")
+    if not isinstance(name, str) or not name.strip():
         raise HTTPException(400, "Tag name required")
+    name = name.strip().lower()
     with transaction() as conn:
         conn.execute("INSERT OR IGNORE INTO tags (name) VALUES (?)", (name,))
         tid = conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()["id"]
         conn.execute("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, source) VALUES (?,?,?)",
                      (a["id"], tid, "manual"))
-    ingest.reindex_fts(a["id"])
-    ingest.reindex_embedding(a["id"])
+        conn.execute("UPDATE assets SET updated_at=? WHERE id=?", (now_iso(), a["id"]))
+        ingest.update_fts(conn, a["id"])
+    ingest.refresh_embedding(a["id"])
     log("tag.add", user=user, target_type="asset", target_id=uuid, detail=name)
-    return {"ok": True}
+    return {"ok": True, "name": name}
 
 
 @app.delete("/api/assets/{uuid}/tags")
 @app.delete("/api/assets/{uuid}/tags/{name:path}")
 def remove_tag(uuid: str, name: str, user: dict = Depends(require_role("contributor"))):
     a = _get_asset_or_404(uuid)
+    name = name.strip().lower()
     with transaction() as conn:
         conn.execute(
             "DELETE FROM asset_tags WHERE asset_id = ? AND tag_id = "
-            "(SELECT id FROM tags WHERE name = ?)", (a["id"], name.lower()))
-    ingest.reindex_fts(a["id"])
+            "(SELECT id FROM tags WHERE name = ?)", (a["id"], name))
+        conn.execute("UPDATE assets SET updated_at=? WHERE id=?", (now_iso(), a["id"]))
+        ingest.update_fts(conn, a["id"])
+    ingest.refresh_embedding(a["id"])
+    log("tag.remove", user=user, target_type="asset", target_id=uuid, detail=name)
     return {"ok": True}
 
 
@@ -401,7 +411,8 @@ def asset_metadata(uuid: str, user: dict = Depends(require_user)):
 def list_tags(user: dict = Depends(require_user)):
     rows = get_conn().execute(
         "SELECT t.name, COUNT(at.asset_id) c FROM tags t "
-        "LEFT JOIN asset_tags at ON at.tag_id = t.id GROUP BY t.name ORDER BY c DESC, t.name").fetchall()
+        "JOIN asset_tags at ON at.tag_id = t.id JOIN assets a ON a.id = at.asset_id "
+        "WHERE a.status = 'active' GROUP BY t.name ORDER BY c DESC, t.name").fetchall()
     return {"tags": [dict(r) for r in rows]}
 
 
@@ -411,7 +422,8 @@ def list_tags(user: dict = Depends(require_user)):
 @app.get("/api/collections")
 def list_collections(user: dict = Depends(require_user)):
     rows = get_conn().execute(
-        "SELECT c.*, (SELECT COUNT(*) FROM collection_assets ca WHERE ca.collection_id = c.id) AS asset_count "
+        "SELECT c.*, (SELECT COUNT(*) FROM collection_assets ca JOIN assets a ON a.id = ca.asset_id "
+        "WHERE ca.collection_id = c.id AND a.status = 'active') AS asset_count "
         "FROM collections c ORDER BY c.name").fetchall()
     return {"collections": [dict(r) for r in rows]}
 
@@ -452,10 +464,10 @@ def add_to_collection(cid: int, body: dict = Body(...),
         for u in uuids:
             row = conn.execute("SELECT id FROM assets WHERE uuid = ?", (u,)).fetchone()
             if row:
-                conn.execute(
+                cur = conn.execute(
                     "INSERT OR IGNORE INTO collection_assets (collection_id, asset_id, added_at) VALUES (?,?,?)",
                     (cid, row["id"], now_iso()))
-                added += 1
+                added += cur.rowcount
     log("collection.add", user=user, target_type="collection", target_id=cid, detail=f"{added} assets")
     return {"ok": True, "added": added}
 
@@ -524,7 +536,7 @@ def public_share(token: str):
     a = get_conn().execute("SELECT * FROM assets WHERE id = ?", (s["target_id"],)).fetchone()
     if not a:
         raise HTTPException(404, "Asset unavailable")
-    a = dict(a)
+    a = {k: escape(v) if isinstance(v, str) else v for k, v in dict(a).items()}
     can_dl = s["permission"] == "download"
     dl = (f'<a class="btn" href="/s/{token}/file">Download original</a>' if can_dl else "")
     return f"""<!doctype html><html><head><meta charset="utf-8">
@@ -575,7 +587,8 @@ def stats(user: dict = Depends(require_user)):
         "SELECT media_type, COUNT(*) c FROM assets WHERE status='active' GROUP BY media_type")}
     total = conn.execute("SELECT COUNT(*) c FROM assets WHERE status='active'").fetchone()["c"]
     size = conn.execute("SELECT COALESCE(SUM(size),0) s FROM assets WHERE status='active'").fetchone()["s"]
-    tags = conn.execute("SELECT COUNT(*) c FROM tags").fetchone()["c"]
+    tags = conn.execute("SELECT COUNT(DISTINCT at.tag_id) FROM asset_tags at "
+                        "JOIN assets a ON a.id=at.asset_id WHERE a.status='active'").fetchone()[0]
     cols = conn.execute("SELECT COUNT(*) c FROM collections").fetchone()["c"]
     # storage saved through dedup: bytes that would exist without content-addressing
     dup = conn.execute(
@@ -659,7 +672,7 @@ def set_custom_value(uuid: str, field_id: int, body: dict = Body(...),
             "INSERT INTO asset_custom_values (asset_id, field_id, value) VALUES (?,?,?) "
             "ON CONFLICT(asset_id, field_id) DO UPDATE SET value = excluded.value",
             (a["id"], field_id, body.get("value")))
-    ingest.reindex_fts(a["id"])
+        ingest.update_fts(conn, a["id"])
     return {"ok": True}
 
 

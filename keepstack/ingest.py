@@ -10,6 +10,7 @@ here, once, at upload time.
 from __future__ import annotations
 
 import json
+import logging
 import uuid as uuidlib
 from typing import BinaryIO, Optional
 
@@ -33,8 +34,13 @@ def _set_tags(conn, asset_id: int, tags: list[tuple[str, float]], source: str) -
 
 
 def reindex_fts(asset_id: int) -> None:
-    """Rebuild the FTS row for an asset from its current state."""
-    conn = get_conn()
+    """Standalone rebuild for the CLI. Writers use their existing transaction."""
+    with transaction() as conn:
+        update_fts(conn, asset_id)
+
+
+def update_fts(conn, asset_id: int) -> None:
+    """Update the search row without committing the caller's changes."""
     a = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
     if not a:
         return
@@ -61,7 +67,6 @@ def reindex_fts(asset_id: int) -> None:
             a["filename"] or "", " ".join(tags), meta_text, " ".join(custom),
         ),
     )
-    conn.commit()
 
 
 def reindex_embedding(asset_id: int) -> None:
@@ -81,8 +86,18 @@ def reindex_embedding(asset_id: int) -> None:
         vec = ai.embed_image(storage.blob_path(a["storage_key"]))
     if vec is None:
         vec = ai.embed(text or a["filename"])
-    conn.execute("UPDATE assets SET embedding = ? WHERE id = ?", (ai.pack_embedding(vec), asset_id))
-    conn.commit()
+    # A slower computation must not overwrite a more recent edit.
+    with transaction() as conn:
+        conn.execute("UPDATE assets SET embedding = ? WHERE id = ? AND updated_at = ?",
+                     (ai.pack_embedding(vec), asset_id, a["updated_at"]))
+
+
+def refresh_embedding(asset_id: int) -> None:
+    """Optional enrichment runs outside the write lock, after keyword search is current."""
+    try:
+        reindex_embedding(asset_id)
+    except Exception:
+        logging.getLogger(__name__).exception("Could not refresh embedding for asset %s", asset_id)
 
 
 def ingest_stream(
@@ -115,6 +130,7 @@ def ingest_stream(
     thumb_key = thumbnails.ensure_thumbnail(sha, key, meta["media_type"], ext)
 
     desc = meta.get("descriptive", {})
+    enrichment = ai.enrich_image(blob, meta["mime"]) if run_ai and meta["media_type"] == "image" else {}
     now = now_iso()
     asset_uuid = str(uuidlib.uuid4())
     with transaction() as conn:
@@ -130,7 +146,8 @@ def ingest_stream(
                 asset_uuid, sha, filename, filename, meta["mime"], meta["media_type"], ext,
                 size, meta["width"], meta["height"], meta["duration"],
                 title or desc.get("title") or filename,
-                desc.get("description"), None, "active",
+                desc.get("description") or enrichment.get("caption") or None,
+                enrichment.get("alt_text") or None, "active",
                 key, thumb_key, desc.get("creator"),
                 ", ".join(desc["keywords"]) if isinstance(desc.get("keywords"), list) else desc.get("keywords"),
                 desc.get("publisher"), desc.get("date"),
@@ -155,23 +172,10 @@ def ingest_stream(
                 kws = [kws]
             _set_tags(conn, asset_id, [(k, 1.0) for k in kws], "embedded")
 
-    # AI enrichment (image only) after the row exists.
-    if run_ai and meta["media_type"] == "image":
-        enr = ai.enrich_image(blob, meta["mime"])
-        with transaction() as conn:
-            if enr.get("tags"):
-                _set_tags(conn, asset_id, enr["tags"], "ai")
-            updates, vals = [], []
-            a = conn.execute("SELECT alt_text, description FROM assets WHERE id = ?", (asset_id,)).fetchone()
-            if enr.get("alt_text") and not a["alt_text"]:
-                updates.append("alt_text = ?"); vals.append(enr["alt_text"])
-            if enr.get("caption") and not a["description"]:
-                updates.append("description = ?"); vals.append(enr["caption"])
-            if updates:
-                vals.append(asset_id)
-                conn.execute(f"UPDATE assets SET {', '.join(updates)} WHERE id = ?", vals)
+        if enrichment.get("tags"):
+            _set_tags(conn, asset_id, enrichment["tags"], "ai")
+        update_fts(conn, asset_id)
 
-    reindex_fts(asset_id)
-    reindex_embedding(asset_id)
+    refresh_embedding(asset_id)
 
     return dict(get_conn().execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone())
