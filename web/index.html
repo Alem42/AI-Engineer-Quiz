@@ -159,10 +159,10 @@
   </div>
 
   <!-- Asset detail drawer -->
-  <div id="drawer" class="drawer hidden">
+  <div id="drawer" class="drawer hidden" role="dialog" aria-label="Asset details" aria-modal="true">
     <div class="drawer-backdrop"></div>
     <div class="drawer-panel">
-      <button id="drawer-close" class="drawer-close">&times;</button>
+      <button id="drawer-close" class="drawer-close" aria-label="Close details">&times;</button>
       <div id="drawer-body"></div>
     </div>
   </div>
@@ -187,5 +187,6 @@
   <div id="toast" class="toast hidden" role="status"></div>
 
   <script src="/app.js"></script>
+  <script src="/detail.js"></script>
 </body>
 </html>
